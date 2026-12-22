@@ -4,6 +4,7 @@ and releases its own pooled connection so failures are easy to trace.
 
 import os
 
+import pycountry
 from psycopg2 import pool
 from psycopg2.extras import RealDictCursor
 
@@ -79,6 +80,11 @@ def update_user_password(user_id: int, new_password_hash: str) -> None:
 # ---------- countries and cities (reference data, filled in as users favorite places) ----------
 
 def get_or_create_country(country_name: str) -> int:
+    try:
+        country_name = pycountry.countries.lookup(country_name).name
+    except LookupError:
+        raise ValueError(f"{country_name!r} is not a recognized country name")
+
     connection = get_connection()
     try:
         with connection.cursor() as cursor:
