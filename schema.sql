@@ -1,5 +1,3 @@
--- WeatherGuy database schema (see SYSTEM_DESIGN.md section 6 for the data model)
-
 CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
     email VARCHAR(255) UNIQUE NOT NULL,
