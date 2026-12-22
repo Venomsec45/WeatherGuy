@@ -9,7 +9,7 @@ import logging
 import os
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 import cache
 import database
@@ -44,12 +44,12 @@ app = FastAPI(title="WeatherGuy API")
 def get_client_ip(request: Request) -> str:
     if request.client is None:
         return "unknown"
-    return request.client.host
+    return request.client.host # Example: 201.1.34.56
 
 
 def enforce_rate_limit(request: Request, route_name: str) -> None:
     client_ip = get_client_ip(request)
-    rate_limit_key = f"rate_limit:{route_name}:{client_ip}"
+    rate_limit_key = f"rate_limit:{route_name}:{client_ip}" # Example: rate_limit:login:193.168.1.1
     is_allowed = cache.check_rate_limit(
         rate_limit_key,
         GENERAL_RATE_LIMIT_MAX_REQUESTS,
@@ -59,22 +59,60 @@ def enforce_rate_limit(request: Request, route_name: str) -> None:
         raise HTTPException(status_code=429, detail="Too many requests, slow down")
 
 
-def get_current_session(request: Request) -> dict:
+def touch_session(session_id: str, response: Response) -> dict | None:
+    """Slide the session's expiry forward (Redis + cookie) and return its
+    data, or None if the session_id is missing/expired."""
+    session_data = cache.get_session(session_id)
+    if session_data is None:
+        return None
+
+    # Reissue the cookie with a fresh max_age so an active user's browser
+    # does not drop it at the fixed 6-minute mark set at login time, even
+    # though cache.get_session() already slid the Redis-side expiry forward.
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=session_id,
+        httponly=True,
+        secure=COOKIE_IS_SECURE,
+        samesite="lax",
+        max_age=cache.SESSION_TTL_SECONDS,
+    )
+    return session_data
+
+
+def get_current_session(request: Request, response: Response) -> dict:
     session_id = request.cookies.get(SESSION_COOKIE_NAME)
     if session_id is None:
         raise HTTPException(status_code=401, detail="Not logged in")
 
-    session_data = cache.get_session(session_id)
+    session_data = touch_session(session_id, response)
     if session_data is None:
         raise HTTPException(status_code=401, detail="Session expired, please log in again")
 
     return session_data
 
 
+def keep_session_alive(request: Request, response: Response) -> None:
+    """For routes that don't require login (e.g. public weather lookups):
+    if the caller happens to have a session cookie, slide its expiry
+    forward too, so a logged-in user actively using the app doesn't get
+    logged out just because they haven't hit a login-required route."""
+    session_id = request.cookies.get(SESSION_COOKIE_NAME)
+    if session_id is not None:
+        touch_session(session_id, response)
+
+
 def require_admin_role(session: dict = Depends(get_current_session)) -> dict:
     if session.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin role required")
     return session
+
+
+@app.get("/")
+def root(request: Request) -> RedirectResponse:
+    if request.cookies.get(SESSION_COOKIE_NAME) is None:
+        return RedirectResponse(url="/v1/auth/login", status_code=302)
+    return RedirectResponse(url="/v1/weather", status_code=302)
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +272,11 @@ def fetch_weather_with_cache(cache_key: str, fetch_function, *fetch_args) -> dic
     if cached_weather is not None:
         return cached_weather
 
-    fresh_weather = fetch_function(*fetch_args)
+    try:
+        fresh_weather = fetch_function(*fetch_args)
+    except weather_client.CityNotFoundError:
+        raise HTTPException(status_code=400, detail="Please enter a valid city name")
+
     if fresh_weather is None:
         raise HTTPException(status_code=503, detail="Weather service is temporarily unavailable")
 
@@ -243,7 +285,12 @@ def fetch_weather_with_cache(cache_key: str, fetch_function, *fetch_args) -> dic
 
 
 @app.get("/v1/weather")
-def get_weather(city: str | None = None, lat: float | None = None, lon: float | None = None) -> dict:
+def get_weather(
+    city: str | None = None,
+    lat: float | None = None,
+    lon: float | None = None,
+    _: None = Depends(keep_session_alive),
+) -> dict:
     if city is not None:
         cache_key = f"city:{city.lower()}"
         return fetch_weather_with_cache(cache_key, weather_client.get_weather_by_city, city)
@@ -258,7 +305,9 @@ def get_weather(city: str | None = None, lat: float | None = None, lon: float | 
 
 
 @app.get("/v1/weather/search/{city}")
-def search_weather_by_city(city: str, request: Request) -> dict:
+def search_weather_by_city(
+    city: str, request: Request, _: None = Depends(keep_session_alive)
+) -> dict:
     enforce_rate_limit(request, "weather-search")
 
     if not city.strip():
@@ -283,7 +332,11 @@ def add_favorite_city(
     payload: FavoriteCreateRequest,
     session: dict = Depends(get_current_session),
 ) -> dict:
-    city_id = database.get_or_create_city(payload.country_name, payload.city_name)
+    try:
+        city_id = database.get_or_create_city(payload.country_name, payload.city_name)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
     favorite_id = database.add_favorite(session["user_id"], city_id)
     return {"id": favorite_id, "country_name": payload.country_name, "city_name": payload.city_name}
 
