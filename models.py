@@ -4,7 +4,6 @@ import re
 
 from pydantic import BaseModel, EmailStr, field_validator
 
-
 PASSWORD_MIN_LENGTH = 8
 
 
