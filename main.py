@@ -162,11 +162,9 @@ def log_in(payload: LoginRequest, request: Request, response: Response) -> dict:
         )
 
     user_row = database.get_user_by_email(payload.email)
-    login_is_valid = user_row is not None and security.verify_password(
+    if user_row is None or not security.verify_password(
         payload.password, user_row["password_hash"]
-    )
-
-    if not login_is_valid:
+    ):
         cache.record_failed_login(payload.email)
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
