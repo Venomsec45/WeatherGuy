@@ -103,7 +103,11 @@ def keep_session_alive(request: Request, response: Response) -> None:
 
 
 def require_admin_role(session: dict = Depends(get_current_session)) -> dict:
-    if session.get("role") != "admin":
+    # Re-check the role against Postgres instead of trusting the cached
+    # session value, so a demotion takes effect immediately instead of
+    # waiting up to SESSION_TTL_SECONDS for the Redis session to expire.
+    current_user = database.get_user_by_id(session["user_id"])
+    if current_user is None or current_user["role"] != "admin":
         raise HTTPException(status_code=403, detail="Admin role required")
     return session
 
